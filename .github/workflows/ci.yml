@@ -1,0 +1,152 @@
+name: CMake SDK packages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: ./build-common/actions/setup-python-lint
+
+      - run: make check PYTHON=python
+
+      - name: Select all hosts for manual builds
+        id: plan
+        run: |
+          targets=$(jq -c 'if env.GITHUB_EVENT_NAME == "workflow_dispatch" then . else .[:1] end' <<'JSON'
+          [
+            {"host":"x86_64-linux-gnu","runner":"ubuntu-26.04"},
+            {"host":"aarch64-linux-gnu","runner":"ubuntu-26.04-arm"},
+            {"host":"x86_64-linux-musl","runner":"ubuntu-26.04"},
+            {"host":"aarch64-linux-musl","runner":"ubuntu-26.04-arm"},
+            {"host":"x86_64-macos","runner":"xcode-27"},
+            {"host":"aarch64-macos","runner":"xcode-27"},
+            {"host":"x86_64-windows","runner":"windows-2025-vs2026"},
+            {"host":"aarch64-windows","runner":"windows-11-vs2026-arm"}
+          ]
+          JSON
+          )
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.targets) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.host }}
+      PYTHONPATH: build-common/python
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Fetch locked inputs
+        run: python scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist fetch
+
+      - name: Package Linux tools
+        if: runner.os == 'Linux'
+        run: |
+          case "$TARGET" in
+            x86_64-linux-gnu) image=debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d ;;
+            aarch64-linux-gnu) image=debian@sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b ;;
+            x86_64-linux-musl) image=alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf ;;
+            aarch64-linux-musl) image=alpine@sha256:1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29 ;;
+          esac
+          docker run --rm -e TARGET -v "$PWD:/work" -w /work "$image" sh -ec '
+            if [ -f /etc/alpine-release ]; then
+              apk add --no-cache build-base cmake ninja openssl-dev python3 linux-headers
+            else
+              apt-get update
+              apt-get install -y --no-install-recommends make python3
+            fi
+            make package HOST="$TARGET"
+          '
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Package macOS and Windows tools
+        if: runner.os != 'Linux'
+        run: python scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist package
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: out/dist/aosstudio-cmake-*-${{ matrix.host }}.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Verify Linux tools in a clean runtime
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -e TARGET -e PYTHONPATH -e PYTHONDONTWRITEBYTECODE -v "$PWD:/work" -w /work "$IMAGE" sh -ec '
+            if [ -f /etc/alpine-release ]; then
+              apk add --no-cache python3 libstdc++ libssl3
+            else
+              apt-get update
+              apt-get install -y --no-install-recommends python3 libstdc++6
+            fi
+            python3 scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist verify
+          '
+
+      - name: Verify macOS and Windows tools
+        if: runner.os != 'Linux'
+        run: |
+          if [[ "$TARGET" == x86_64-macos ]]; then
+            /usr/bin/arch -x86_64 python3 scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist verify
+          else
+            python scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist verify
+          fi
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: aosstudio-cmake-*.zip
+          skip-decompress: true
+          merge-multiple: true
+          path: out/dist
+
+      - name: Collect all eight verified SDK archives
+        id: assets
+        run: |
+          shopt -s nullglob
+          files=(out/dist/aosstudio-cmake-*.zip)
+          test "${#files[@]}" -eq 8
+          printf '%s\n' 'paths<<EOF' "${files[@]}" EOF >> "$GITHUB_OUTPUT"
+
+      - uses: aosstudio/build-common/actions/publish-nightly@8a99c899f6b462b3313134fc7d9c40b9b5bf88a5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          assets: ${{ steps.assets.outputs.paths }}
