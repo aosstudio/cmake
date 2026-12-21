@@ -5,6 +5,8 @@ set -eu
 work=$1
 prefix=$2
 export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1740000000
+# CMake 4 dropped compatibility with the policy baseline in CMake 3.22.1.
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 export TMPDIR="$work/tmp"
 mkdir -p "$TMPDIR" "$prefix/bin"
 for tool in cmake ninja; do

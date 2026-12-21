@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: CMake version
+        required: true
+        type: choice
+        default: '3.31.6'
+        options:
+          - '3.31.6'
+          - '3.22.1'
+      build_revision:
+        description: AOSStudio build revision for the selected CMake version
+        required: true
+        type: string
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+    steps:
+      - name: Validate version and release revision
+        env:
+          VERSION: ${{ inputs.version }}
+          BUILD_REVISION: ${{ inputs.build_revision }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD_REVISION" =~ ^[1-9][0-9]*$ ]]
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check all Nightly ZIPs against the selected CMake lock
+        id: metadata
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -er --arg v "$VERSION" '.cmake | select(. == $v)' "locks/cmake-$VERSION.json")
+          ninja=$(jq -er '.ninja' "locks/cmake-$version.json")
+          targets=$(jq -er '.[].host' ci/targets.json)
+          assets=()
+          while read -r target; do
+            name="aosstudio-cmake-$version-$target.zip"
+            echo "Checking $name"
+            gh release download latest --pattern "$name" --dir "$RUNNER_TEMP"
+            properties=$(unzip -p "$RUNNER_TEMP/$name" "cmake-$version/source.properties")
+            grep -Fx "Pkg.Desc = CMake $version" <<< "$properties"
+            grep -Fx "Pkg.Revision = $version" <<< "$properties"
+            notice=$(unzip -p "$RUNNER_TEMP/$name" "cmake-$version/NOTICE.txt")
+            grep -Fx "CMake $version" <<< "$notice"
+            grep -F "Ninja $ninja - " <<< "$notice"
+            assets+=("$name")
+          done <<< "$targets"
+          printf '%s\n' 'assets<<EOF' "${assets[@]}" EOF >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish versioned release
+        uses: aosstudio/build-common/actions/publish-versioned@d0fc4e88eeca2369bfb763ca95436d5e2121fc2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          version: ${{ steps.metadata.outputs.version }}
+          build_revision: ${{ inputs.build_revision }}
+          assets: ${{ steps.metadata.outputs.assets }}
+          notes: >-
+            [CMake source lock](https://github.com/${{ github.repository }}/blob/v${{ steps.metadata.outputs.version }}-${{ inputs.build_revision }}/locks/cmake-${{ steps.metadata.outputs.version }}.json)
+            · [Build instructions](https://github.com/${{ github.repository }}/blob/v${{ steps.metadata.outputs.version }}-${{ inputs.build_revision }}/docs/build.md)

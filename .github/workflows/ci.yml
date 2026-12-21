@@ -1,10 +1,14 @@
-name: CMake SDK packages
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
 
 permissions:
   contents: read
@@ -24,22 +28,20 @@ jobs:
 
       - run: make check PYTHON=python
 
-      - name: Select all hosts for manual builds
+      - name: Select both versions for CI or all hosts for a Build
         id: plan
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          targets=$(jq -c 'if env.GITHUB_EVENT_NAME == "workflow_dispatch" then . else .[:1] end' <<'JSON'
-          [
-            {"host":"x86_64-linux-gnu","runner":"ubuntu-26.04"},
-            {"host":"aarch64-linux-gnu","runner":"ubuntu-26.04-arm"},
-            {"host":"x86_64-linux-musl","runner":"ubuntu-26.04"},
-            {"host":"aarch64-linux-musl","runner":"ubuntu-26.04-arm"},
-            {"host":"x86_64-macos","runner":"xcode-27"},
-            {"host":"aarch64-macos","runner":"xcode-27"},
-            {"host":"x86_64-windows","runner":"windows-2025-vs2026"},
-            {"host":"aarch64-windows","runner":"windows-11-vs2026-arm"}
-          ]
-          JSON
-          )
+          versions=$(jq -sc 'map(.cmake)' locks/cmake-*.json)
+          targets=$(jq -ec --arg version "$VERSION" --argjson versions "$versions" '
+            if $version == "" then
+              [.[] | select(.host == "x86_64-linux-gnu") | . + {version: $versions[]}]
+            elif $versions | index($version) then
+              map(. + {version: $version})
+            else
+              error("Unsupported CMake version: " + $version)
+            end' ci/targets.json)
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
   build:
@@ -50,6 +52,7 @@ jobs:
         include: ${{ fromJSON(needs.check.outputs.targets) }}
     runs-on: ${{ matrix.runner }}
     env:
+      CMAKE_VERSION: ${{ matrix.version }}
       TARGET: ${{ matrix.host }}
       PYTHONPATH: build-common/python
       PYTHONDONTWRITEBYTECODE: '1'
@@ -78,7 +81,7 @@ jobs:
             x86_64-linux-musl) image=alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf ;;
             aarch64-linux-musl) image=alpine@sha256:1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29 ;;
           esac
-          docker run --rm -e TARGET -v "$PWD:/work" -w /work "$image" sh -ec '
+          docker run --rm -e CMAKE_VERSION -e TARGET -v "$PWD:/work" -w /work "$image" sh -ec '
             if [ -f /etc/alpine-release ]; then
               apk add --no-cache build-base cmake ninja openssl-dev python3 linux-headers
             else
@@ -89,20 +92,29 @@ jobs:
           '
           echo "IMAGE=$image" >> "$GITHUB_ENV"
 
-      - name: Package macOS and Windows tools
-        if: runner.os != 'Linux'
+      - name: Build CMake for Windows ARM64 from source
+        if: matrix.host == 'aarch64-windows' && matrix.version == '3.22.1'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=arm64 -host_arch=arm64 || exit /b 1
+          python scripts/package.py --host "%TARGET%" --inputs out/inputs --dist out/dist package
+
+      - name: Package macOS and Windows tools from upstream binaries
+        if: runner.os != 'Linux' && !(matrix.host == 'aarch64-windows' && matrix.version == '3.22.1')
         run: python scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist package
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: out/dist/aosstudio-cmake-*-${{ matrix.host }}.zip
-          archive: false
+          name: aosstudio-cmake-${{ matrix.version }}-${{ matrix.host }}.zip
+          path: out/dist/aosstudio-cmake-${{ matrix.version }}-${{ matrix.host }}.zip
+          compression-level: 0
           if-no-files-found: error
 
       - name: Verify Linux tools in a clean runtime
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -e TARGET -e PYTHONPATH -e PYTHONDONTWRITEBYTECODE -v "$PWD:/work" -w /work "$IMAGE" sh -ec '
+          docker run --rm -e CMAKE_VERSION -e TARGET -e PYTHONPATH -e PYTHONDONTWRITEBYTECODE -v "$PWD:/work" -w /work "$IMAGE" sh -ec '
             if [ -f /etc/alpine-release ]; then
               apk add --no-cache python3 libstdc++ libssl3
             else
@@ -120,33 +132,3 @@ jobs:
           else
             python scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist verify
           fi
-
-  publish:
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: nightly-release
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: aosstudio-cmake-*.zip
-          skip-decompress: true
-          merge-multiple: true
-          path: out/dist
-
-      - name: Collect all eight verified SDK archives
-        id: assets
-        run: |
-          shopt -s nullglob
-          files=(out/dist/aosstudio-cmake-*.zip)
-          test "${#files[@]}" -eq 8
-          printf '%s\n' 'paths<<EOF' "${files[@]}" EOF >> "$GITHUB_OUTPUT"
-
-      - uses: aosstudio/build-common/actions/publish-nightly@8a99c899f6b462b3313134fc7d9c40b9b5bf88a5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        with:
-          assets: ${{ steps.assets.outputs.paths }}
