@@ -1,0 +1,10 @@
+[
+  {"host":"x86_64-linux-gnu","runner":"ubuntu-26.04"},
+  {"host":"aarch64-linux-gnu","runner":"ubuntu-26.04-arm"},
+  {"host":"x86_64-linux-musl","runner":"ubuntu-26.04"},
+  {"host":"aarch64-linux-musl","runner":"ubuntu-26.04-arm"},
+  {"host":"x86_64-macos","runner":"xcode-27"},
+  {"host":"aarch64-macos","runner":"xcode-27"},
+  {"host":"x86_64-windows","runner":"windows-2025-vs2026"},
+  {"host":"aarch64-windows","runner":"windows-11-vs2026-arm"}
+]

@@ -2,7 +2,9 @@
 
 import argparse
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
@@ -11,9 +13,15 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from build_common.fetch import fetch_verified, sha256_file
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / "locks/inputs.json").read_bytes())
-CMAKE: str = LOCK["cmake"]
+CMAKE = os.environ.get("CMAKE_VERSION", "3.31.6")
+LOCK_PATH = ROOT / f"locks/cmake-{CMAKE}.json"
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", CMAKE) or not LOCK_PATH.is_file():
+    raise ValueError(f"Unsupported CMake version: {CMAKE}")
+LOCK = json.loads(LOCK_PATH.read_bytes())
+if LOCK["cmake"] != CMAKE:
+    raise ValueError(f"Incorrect version in {LOCK_PATH}")
 NINJA: str = LOCK["ninja"]
+FILES = LOCK["files"] | json.loads((ROOT / f"locks/ninja-{NINJA}.json").read_bytes())
 CMAKE_SOURCE = f"cmake-{CMAKE}.tar.gz"
 NINJA_SOURCE = f"ninja-{NINJA}.tar.gz"
 BINARY = {
@@ -24,8 +32,13 @@ BINARY = {
     "x86_64-windows": ("windows-x86_64.zip", "win"),
     "aarch64-windows": ("windows-arm64.zip", "winarm64"),
 }
-OPENSSL = {"x86_64-linux-gnu": "1_1_1v", "aarch64-linux-gnu": "1_1_1f"}
+OPENSSL = LOCK["openssl"]
 MUSL = ("x86_64-linux-musl", "aarch64-linux-musl")
+
+
+def build_windows_arm(host: str) -> bool:
+    # Kitware did not publish a Windows ARM64 archive for 3.22.1.
+    return host == "aarch64-windows" and CMAKE == "3.22.1"
 
 
 def inputs(host: str) -> dict[str, str]:
@@ -38,7 +51,8 @@ def inputs(host: str) -> dict[str, str]:
         suffix, ninja = BINARY[host]
         cm = f"cmake-{CMAKE}-{suffix}"
         nj = f"ninja-{ninja}.zip"
-        files[cm] = f"{kitware}/{cm}"
+        if not build_windows_arm(host):
+            files[cm] = f"{kitware}/{cm}"
         files[nj] = (
             f"https://github.com/ninja-build/ninja/releases/download/v{NINJA}/{nj}"
         )
@@ -53,7 +67,7 @@ def inputs(host: str) -> dict[str, str]:
 def prepare(directory: Path, host: str, fetch: bool) -> None:
     for name, url in inputs(host).items():
         path = directory / name
-        expected = LOCK["files"][name]["sha256"]
+        expected = FILES[name]["sha256"]
         if fetch:
             fetch_verified(path, url, expected)
         elif not path.is_file() or sha256_file(path) != expected:
@@ -91,14 +105,17 @@ def unpack(archive: Path, to: Path, *, notices_only: bool = False) -> None:
 def notices(source: Path, directory: Path, host: str) -> bytes:
     cm = source / f"cmake-{CMAKE}"
     nj = source / f"ninja-{NINJA}"
+    # Match the target's native notice ordering and path separators on any builder.
+    target_path = PureWindowsPath if host.endswith("windows") else PurePosixPath
     files = [cm / "Copyright.txt", cm / "Source/kwsys/Copyright.txt", nj / "COPYING"]
     for name in ("Copyright.txt", "LICENSE", "COPYING", "NOTICE"):
-        files.extend(sorted((cm / "Utilities").glob(f"*/{name}")))
+        files.extend(sorted((cm / "Utilities").glob(f"*/{name}"), key=target_path))
     texts = [
         f"CMake {CMAKE}\nNinja {NINJA} - Copyright 2011 Google Inc. All Rights Reserved."
     ]
     for path in files:
-        texts.append(f"{path.relative_to(source)}\n{path.read_text(encoding='utf-8')}")
+        label = target_path(path.relative_to(source))
+        texts.append(f"{label}\n{path.read_text(encoding='utf-8')}")
     headers = nj / "src/third_party"
     texts.append(
         (headers / "emhash/hash_table8.hpp")
@@ -131,11 +148,37 @@ def notices(source: Path, directory: Path, host: str) -> bytes:
 def package(host: str, directory: Path, work: Path, output: Path) -> None:
     source = work / "src"
     for archive in (CMAKE_SOURCE, NINJA_SOURCE):
-        unpack(directory / archive, source, notices_only=host not in MUSL)
+        unpack(
+            directory / archive,
+            source,
+            notices_only=host not in MUSL and not build_windows_arm(host),
+        )
     exe = ".exe" if host.endswith("windows") else ""
     if host in MUSL:
         root = work / "prefix"
         subprocess.run(["sh", ROOT / "scripts/build-musl.sh", source, root], check=True)
+    elif build_windows_arm(host):
+        root = work / "prefix"
+        unpack(directory / "ninja-winarm64.zip", root / "bin")
+        build = work / "build"
+        subprocess.run(
+            [
+                "cmake",
+                "-S",
+                source / f"cmake-{CMAKE}",
+                "-B",
+                build,
+                "-G",
+                "Ninja",
+                f"-DCMAKE_MAKE_PROGRAM={root.as_posix()}/bin/ninja.exe",
+                f"-DCMAKE_INSTALL_PREFIX={root.as_posix()}",
+                "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DBUILD_TESTING=OFF",
+            ],
+            check=True,
+        )
+        subprocess.run(["cmake", "--build", build, "--target", "install"], check=True)
     else:
         suffix, ninja = BINARY[host]
         unpack(directory / f"cmake-{CMAKE}-{suffix}", work)
@@ -150,6 +193,11 @@ def package(host: str, directory: Path, work: Path, output: Path) -> None:
     for name in ("cmake", "ctest", "ninja"):
         key = f"bin/{name}{exe}"
         data[key] = (root / key).read_bytes()
+        if host.endswith("windows"):
+            offset = int.from_bytes(data[key][60:64], "little")
+            machine = b"\x64\xaa" if host == "aarch64-windows" else b"\x64\x86"
+            if data[key][offset : offset + 6] != b"PE\0\0" + machine:
+                raise ValueError(f"Unexpected Windows architecture for {key}")
         if "-linux-" in host:
             arch, _, libc = host.split("-")
             loader = (

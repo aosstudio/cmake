@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: CMake version
+        required: true
+        type: choice
+        default: '3.31.6'
+        options:
+          - '3.31.6'
+          - '3.22.1'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ inputs.version }}
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: aosstudio-cmake-${{ inputs.version }}-*.zip
+          merge-multiple: true
+          path: out/dist
+
+      - name: Collect all eight verified SDK archives
+        id: assets
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          shopt -s nullglob
+          files=(out/dist/aosstudio-cmake-"$VERSION"-*.zip)
+          test "${#files[@]}" -eq 8
+          printf '%s\n' 'paths<<EOF' "${files[@]}" EOF >> "$GITHUB_OUTPUT"
+
+      - uses: aosstudio/build-common/actions/publish-nightly@d0fc4e88eeca2369bfb763ca95436d5e2121fc2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          assets: ${{ steps.assets.outputs.paths }}
