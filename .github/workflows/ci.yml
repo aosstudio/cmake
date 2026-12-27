@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      version:
+      build_inputs:
         type: string
+        required: true
+    outputs:
+      targets:
+        value: ${{ jobs.check.outputs.targets }}
 
 permissions:
   contents: read
@@ -28,19 +32,20 @@ jobs:
 
       - run: make check PYTHON=python
 
-      - name: Select both versions for CI or all hosts for a Build
+      - name: Select versions and hosts
         id: plan
         env:
-          VERSION: ${{ inputs.version }}
+          BUILD_INPUTS: ${{ inputs.build_inputs || '{}' }}
         run: |
           versions=$(jq -sc 'map(.cmake)' locks/cmake-*.json)
-          targets=$(jq -ec --arg version "$VERSION" --argjson versions "$versions" '
-            if $version == "" then
+          targets=$(jq -ec --argjson build "$BUILD_INPUTS" --argjson versions "$versions" '
+            if $build == {} then
               [.[] | select(.host == "x86_64-linux-gnu") | . + {version: $versions[]}]
-            elif $versions | index($version) then
-              map(. + {version: $version})
+            elif $versions | index($build.version) then
+              map(select($build.all or $build[.host]) | . + {version: $build.version})
+              | if length == 0 then error("Select at least one CMake host") else . end
             else
-              error("Unsupported CMake version: " + $version)
+              error("Unsupported CMake version: " + $build.version)
             end' ci/targets.json)
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 

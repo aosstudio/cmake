@@ -11,6 +11,42 @@ on:
         options:
           - '3.31.6'
           - '3.22.1'
+      all:
+        description: Build all supported hosts
+        type: boolean
+        default: false
+      x86_64-linux-gnu:
+        description: Linux x86-64 with glibc
+        type: boolean
+        default: true
+      aarch64-linux-gnu:
+        description: Linux ARM64 with glibc
+        type: boolean
+        default: false
+      x86_64-linux-musl:
+        description: Linux x86-64 with musl
+        type: boolean
+        default: false
+      aarch64-linux-musl:
+        description: Linux ARM64 with musl
+        type: boolean
+        default: false
+      x86_64-macos:
+        description: macOS Intel
+        type: boolean
+        default: false
+      aarch64-macos:
+        description: macOS Apple Silicon
+        type: boolean
+        default: false
+      x86_64-windows:
+        description: Windows x64
+        type: boolean
+        default: false
+      aarch64-windows:
+        description: Windows ARM64
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +55,7 @@ jobs:
   build:
     uses: ./.github/workflows/ci.yml
     with:
-      version: ${{ inputs.version }}
+      build_inputs: ${{ toJSON(inputs) }}
 
   publish:
     needs: build
@@ -29,6 +65,7 @@ jobs:
       contents: write
     concurrency:
       group: nightly-release
+      queue: max
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -36,15 +73,16 @@ jobs:
           merge-multiple: true
           path: out/dist
 
-      - name: Collect all eight verified SDK archives
+      - name: Collect selected SDK archives
         id: assets
         env:
-          VERSION: ${{ inputs.version }}
+          TARGETS: ${{ needs.build.outputs.targets }}
         run: |
-          shopt -s nullglob
-          files=(out/dist/aosstudio-cmake-"$VERSION"-*.zip)
-          test "${#files[@]}" -eq 8
-          printf '%s\n' 'paths<<EOF' "${files[@]}" EOF >> "$GITHUB_OUTPUT"
+          paths=$(jq -er '.[] | "out/dist/aosstudio-cmake-\(.version)-\(.host).zip"' <<< "$TARGETS")
+          while IFS= read -r path; do
+            test -s "$path" || { echo "Missing or empty archive: $path" >&2; exit 1; }
+          done <<< "$paths"
+          printf 'paths<<EOF\n%s\nEOF\n' "$paths" >> "$GITHUB_OUTPUT"
 
       - uses: aosstudio/build-common/actions/publish-nightly@d0fc4e88eeca2369bfb763ca95436d5e2121fc2c
         env:
