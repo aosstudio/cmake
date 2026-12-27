@@ -1,6 +1,6 @@
 # AOSStudio CMake
 
-This repository packages CMake, CTest and Ninja for Android native builds with the AOSStudio SDK. It supports x86-64 and ARM64 hosts running Linux (glibc or musl), macOS or Windows.
+This repository packages CMake, CTest and Ninja for Android native builds with the AOSStudio SDK. It supports x86-64 and ARM64 hosts running Linux (glibc 2.38+ or musl), macOS or Windows.
 
 AOSStudio’s SDK Manager installs all three tools together. You don’t need to download a ZIP from this repository.
 

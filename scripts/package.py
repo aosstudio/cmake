@@ -10,6 +10,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from build_common.elf import LOADERS, check_elf
 from build_common.fetch import fetch_verified, sha256_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,7 @@ BINARY = {
 }
 OPENSSL = LOCK["openssl"]
 MUSL = ("x86_64-linux-musl", "aarch64-linux-musl")
+RUNTIME = json.loads((ROOT / "locks/linux-runtime.json").read_bytes())
 
 
 def build_windows_arm(host: str) -> bool:
@@ -65,11 +67,17 @@ def inputs(host: str) -> dict[str, str]:
 
 
 def prepare(directory: Path, host: str, fetch: bool) -> None:
-    for name, url in inputs(host).items():
+    files = {name: {"url": url, **FILES[name]} for name, url in inputs(host).items()}
+    if "-linux-" in host:
+        # Alpine uses identical package filenames for different CPU architectures.
+        files.update({f"{host}/{name}": info for name, info in RUNTIME[host].items()})
+        if host in MUSL:
+            files.update(RUNTIME["musl"])
+    for name, info in files.items():
         path = directory / name
-        expected = FILES[name]["sha256"]
+        expected = info["sha256"]
         if fetch:
-            fetch_verified(path, url, expected)
+            fetch_verified(path, info["url"], expected)
         elif not path.is_file() or sha256_file(path) != expected:
             raise ValueError(f"Missing or invalid locked input: {name}")
 
@@ -145,6 +153,55 @@ def notices(source: Path, directory: Path, host: str) -> bytes:
     return "\n\n".join(texts).encode()
 
 
+def linux_runtime(
+    host: str, directory: Path, work: Path, root: Path, data: dict[str, bytes]
+) -> None:
+    stage = work / "runtime"
+    stage.mkdir()
+    for name in RUNTIME[host]:
+        archive = directory / host / name
+        if host in MUSL:
+            with tarfile.open(archive, ignore_zeros=True) as apk:
+                apk.extractall(
+                    stage,
+                    members=(m for m in apk if m.name.startswith("usr/lib/")),
+                    filter="data",
+                )
+        else:
+            subprocess.run(["dpkg-deb", "-x", archive, stage], check=True)
+
+    lib = stage / "usr/lib"
+    libraries = ["libgcc_s.so.1", "libstdc++.so.6"]
+    if host in MUSL:
+        libraries.extend(["libssl.so.3", "libcrypto.so.3"])
+        notices = [directory / name for name in RUNTIME["musl"]]
+    else:
+        lib /= host
+        notices = [
+            stage / "usr/share/doc/gcc-14-base/copyright",
+            Path("/usr/share/common-licenses/GPL-3"),
+        ]
+    data["NOTICE.txt"] += (
+        b"\n\nLinux runtime libraries (search paths adjusted by AOSStudio)\n"
+    )
+    for name, info in RUNTIME[host].items():
+        data["NOTICE.txt"] += f"{info['url']} {info['sha256']}\n".encode()
+    for notice in notices:
+        data["NOTICE.txt"] += b"\n" + notice.read_bytes()
+
+    for name in libraries:
+        # ZIP entries are regular files named by SONAME.
+        binary = (lib / name).resolve(strict=True)
+        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", binary], check=True)
+        data[f"lib/{name}"] = binary.read_bytes()
+    tools = ("cmake", "ctest", "ninja") if host in MUSL else ("ninja",)
+    for tool in tools:
+        subprocess.run(
+            ["patchelf", "--set-rpath", "$ORIGIN/../lib", root / "bin" / tool],
+            check=True,
+        )
+
+
 def package(host: str, directory: Path, work: Path, output: Path) -> None:
     source = work / "src"
     for archive in (CMAKE_SOURCE, NINJA_SOURCE):
@@ -190,6 +247,8 @@ def package(host: str, directory: Path, work: Path, output: Path) -> None:
         "source.properties": f"Pkg.Desc = CMake {CMAKE}\nPkg.Revision = {CMAKE}\n".encode(),
         "NOTICE.txt": notices(source, directory, host),
     }
+    if "-linux-" in host:
+        linux_runtime(host, directory, work, root, data)
     for name in ("cmake", "ctest", "ninja"):
         key = f"bin/{name}{exe}"
         data[key] = (root / key).read_bytes()
@@ -199,15 +258,7 @@ def package(host: str, directory: Path, work: Path, output: Path) -> None:
             if data[key][offset : offset + 6] != b"PE\0\0" + machine:
                 raise ValueError(f"Unexpected Windows architecture for {key}")
         if "-linux-" in host:
-            arch, _, libc = host.split("-")
-            loader = (
-                {
-                    "x86_64": "/lib64/ld-linux-x86-64.so.2",
-                    "aarch64": "/lib/ld-linux-aarch64.so.1",
-                }[arch]
-                if libc == "gnu"
-                else f"/lib/ld-musl-{arch}.so.1"
-            )
+            loader = LOADERS[host]
             if loader.encode() + b"\0" not in data[key]:
                 raise ValueError(f"Expected {loader} in {key}")
     share = root / "share" / f"cmake-{CMAKE.rsplit('.', 1)[0]}"
@@ -236,6 +287,8 @@ def verify(host: str, archive: Path, work: Path) -> None:
     cmake, ctest, ninja = [
         root / f"bin/{name}{exe}" for name in ("cmake", "ctest", "ninja")
     ]
+    if "-linux-" in host:
+        check_elf(root, host, [cmake, ctest, ninja])
     with ZipFile(archive) as z:
         for tool, version in ((cmake, CMAKE), (ctest, CMAKE), (ninja, NINJA)):
             mode = z.getinfo(tool.relative_to(work).as_posix()).external_attr >> 16

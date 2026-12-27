@@ -83,10 +83,10 @@ jobs:
           esac
           docker run --rm -e CMAKE_VERSION -e TARGET -v "$PWD:/work" -w /work "$image" sh -ec '
             if [ -f /etc/alpine-release ]; then
-              apk add --no-cache build-base cmake ninja openssl-dev python3 linux-headers
+              apk add --no-cache build-base cmake ninja openssl-dev patchelf python3 linux-headers
             else
               apt-get update
-              apt-get install -y --no-install-recommends make python3
+              apt-get install -y --no-install-recommends make patchelf python3
             fi
             make package HOST="$TARGET"
           '
@@ -116,10 +116,10 @@ jobs:
         run: |
           docker run --rm -e CMAKE_VERSION -e TARGET -e PYTHONPATH -e PYTHONDONTWRITEBYTECODE -v "$PWD:/work" -w /work "$IMAGE" sh -ec '
             if [ -f /etc/alpine-release ]; then
-              apk add --no-cache python3 libstdc++ libssl3
+              apk add --no-cache binutils python3
             else
               apt-get update
-              apt-get install -y --no-install-recommends python3 libstdc++6
+              apt-get install -y --no-install-recommends binutils python3
             fi
             python3 scripts/package.py --host "$TARGET" --inputs out/inputs --dist out/dist verify
           '

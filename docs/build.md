@@ -1,6 +1,6 @@
 # Building a CMake SDK package
 
-Use Python 3.13 or newer, Make and curl on a disk-backed volume. The defaults are CMake 3.31.6 and Linux x86-64 with glibc. Set `HOST` to the architecture (`x86_64` or `aarch64`) followed by `-linux-gnu`, `-linux-musl`, `-macos` or `-windows`. The architecture is the SDK host, independent of the Android app ABI.
+Use Python 3.13 or newer, Make and curl on a disk-backed volume. Linux packaging also requires patchelf and verification uses GNU readelf from binutils. For glibc packages, use Debian 13 with dpkg-deb and the standard license texts. The defaults are CMake 3.31.6 and Linux x86-64 with glibc. Set `HOST` to the architecture (`x86_64` or `aarch64`) followed by `-linux-gnu`, `-linux-musl`, `-macos` or `-windows`. The architecture is the SDK host, independent of the Android app ABI.
 
 ```sh
 git submodule update --init build-common
@@ -11,7 +11,7 @@ make build verify HOST=x86_64-linux-gnu CMAKE_VERSION=3.31.6
 
 The `build-common` submodule provides verified downloads and shared checks. Install ShellCheck, Ruff and mypy for `make check`. Each CMake lock selects a matching Ninja lock. Use the same `CMAKE_VERSION` for `make fetch` and `make package` to download inputs into `out/inputs` and then assemble offline. Packaging rechecks each SHA-256 and writes `out/dist/aosstudio-cmake-<version>-<host>.zip`. Verification runs the packaged tools on the corresponding host and exercises Ninja generation, the build and CTest.
 
-The Linux musl targets build both tools from source on Alpine. Install `build-base cmake ninja openssl-dev python3 linux-headers curl`. The build uses the host compiler and accepts `JOBS` for parallel compilation. For Windows ARM64, Kitware provides binaries for 3.31.6 only. Build 3.22.1 in an ARM64 Visual Studio developer shell with CMake on the path. The locked ARM64 Ninja builds CMake and CTest. The remaining packages use upstream binaries and can be assembled on Linux. Both macOS packages contain the same universal binaries.
+The Linux musl targets build both tools from source on Alpine. Install `build-base cmake ninja openssl-dev patchelf python3 linux-headers curl`. The build uses the host compiler and accepts `JOBS` for parallel compilation. For Windows ARM64, Kitware provides binaries for 3.31.6 only. Build 3.22.1 in an ARM64 Visual Studio developer shell with CMake on the path. The locked ARM64 Ninja builds CMake and CTest. The remaining packages use upstream executables. Linux packages add private libraries next to the tools, with relative ELF search paths. Both macOS packages contain the same universal binaries.
 
 ## CI and releases
 
@@ -26,3 +26,4 @@ Run **Release** on `main` with the CMake version and a positive build revision, 
 - The locked CMake source archive supplies the KWSys, KWIML, bzip2, cppdap, curl, Expat, JsonCpp, libarchive, liblzma, RHash, libuv, nghttp2, zlib, zstd and FreeBSD ELF notices. Retain the component notices, including the additional Regents terms in the libarchive compression filters. These include permissive BSD, MIT, Apache-2.0, curl, bzip2, zlib and public domain terms.
 - [Ninja 1.13.2](https://github.com/ninja-build/ninja/releases/tag/v1.13.2) uses Apache-2.0. Each binary ZIP is pinned to its release asset digest. The matching source snapshot supplies Ninja's COPYING and the embedded emhash (MIT) and rapidhash (BSD-2-Clause) notices.
 - The build scripts use Apache-2.0. The package retains the upstream licenses of the tools.
+- Linux runtime library hashes are pinned in `locks/linux-runtime.json`. Ninja uses GCC libraries from Debian 13 or Alpine 3.24 (GPLv3 with the GCC Runtime Library Exception). Alpine CMake and CTest also use the bundled OpenSSL 3 libraries (Apache-2.0). The glibc CMake and CTest binaries are unchanged. Verification checks the loader's resolved library paths to catch missing libraries even on development hosts.
