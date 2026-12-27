@@ -218,6 +218,18 @@ def package(host: str, directory: Path, work: Path, output: Path) -> None:
         root = work / "prefix"
         unpack(directory / "ninja-winarm64.zip", root / "bin")
         build = work / "build"
+        # Even SDKs labelled 10.0.26100.0 disagree on the ShellExecuteA import hint.
+        (work / "shell32.def").write_text(
+            "LIBRARY SHELL32.dll\nEXPORTS\nCommandLineToArgvW\nShellExecuteA\n",
+            encoding="ascii",
+        )
+        subprocess.run(
+            ["lib.exe", "/machine:arm64", "/def:shell32.def", "/out:shell32.lib"],
+            cwd=work,
+            check=True,
+        )
+        # MSVC embeds absolute __FILE__ paths and the linker timestamps each PE.
+        flags = f'/experimental:deterministic /pathmap:"{work}"=.'
         subprocess.run(
             [
                 "cmake",
@@ -231,6 +243,9 @@ def package(host: str, directory: Path, work: Path, output: Path) -> None:
                 f"-DCMAKE_INSTALL_PREFIX={root.as_posix()}",
                 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                 "-DCMAKE_BUILD_TYPE=Release",
+                f"-DCMAKE_C_FLAGS_INIT={flags}",
+                f"-DCMAKE_CXX_FLAGS_INIT={flags}",
+                f'-DCMAKE_EXE_LINKER_FLAGS=/Brepro /LIBPATH:"{work.as_posix()}"',
                 "-DBUILD_TESTING=OFF",
             ],
             check=True,
