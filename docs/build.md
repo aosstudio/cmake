@@ -15,7 +15,9 @@ The Linux musl targets build both tools from source on Alpine. Install `build-ba
 
 ## CI and releases
 
-CI checks all locked versions on Linux x86-64 with glibc. Run **Build** for one version to assemble and verify all eight hosts. A successful Build on `main` replaces only that version's ZIPs in Nightly (`latest`).
+CI checks all locked versions on Linux x86-64 with glibc. In **Build**, choose a version and one or more hosts, or select **Build all supported hosts**. Linux x86-64 with glibc is selected by default. Clear it to run only other hosts. A successful Build on `main` replaces only the selected ZIPs in Nightly (`latest`).
+
+Run macOS separately so that a runner shortage cannot block Nightly updates for other hosts. If a job is cancelled while waiting for a runner, start a new Build for just that host and version.
 
 Run **Release** on `main` with the CMake version and a positive build revision, starting at `1`. It checks all eight Nightly packages against the selected CMake and Ninja versions and copies their verified bytes to `v<version>-<build_revision>` without rebuilding. Repeating a release skips identical assets. Use a new revision for changed bytes.
 
